@@ -1,0 +1,77 @@
+# Builds the tweak and the companion app on macOS, so the arm64e slice uses
+# Apple's current ABI (Linux toolchains emit the old one, which crashes or
+# needs "Legacy arm64e" shims on A12+ devices).
+name: Build debs
+
+on:
+  push:
+    branches: [ arm64e-newabi ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      THEOS: ${{ github.workspace }}/theos
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: Install tools
+        run: |
+          brew install ldid-procursus make dpkg xz
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Install Theos
+        run: git clone --depth 1 --recursive --shallow-submodules https://github.com/theos/theos.git "$THEOS"
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          make --version | head -1
+
+      - name: Build tweak
+        working-directory: src
+        run: make package FINALPACKAGE=1 GO_EASY_ON_ME=1 PACKAGE_VERSION=0.1.1
+
+      - name: Build app
+        working-directory: src
+        run: |
+          bash scripts/gen-icons.sh
+          cd app
+          # A jailbreak app runs fine as plain arm64, no arm64e slice needed.
+          make package FINALPACKAGE=1 GO_EASY_ON_ME=1 PACKAGE_VERSION=0.1.1 ARCHS=arm64
+
+      - name: Check architectures
+        working-directory: src
+        run: |
+          mkdir -p out
+          cp packages/*.deb app/packages/*.deb out/
+          for d in out/*.deb; do
+            echo "=== $d"
+            dpkg-deb -I "$d"
+            x="$(mktemp -d)"
+            dpkg-deb -x "$d" "$x"
+            find "$x" -type f \( -name '*.dylib' -o -name PocketPoster \) | while read -r b; do
+              lipo -info "$b"
+              otool -hv "$b"
+              otool -L "$b"
+            done
+          done
+          dylib_dir="$(mktemp -d)"
+          dpkg-deb -x out/com.vortex.pocketplayer_*.deb "$dylib_dir"
+          b="$(find "$dylib_dir" -name PocketPlayer.dylib)"
+          # New ABI = PTRAUTH_ABI capability bit set in the Mach-O header.
+          otool -h -arch arm64e "$b" | tail -1 | awk '{print "arm64e caps:", $4; if ($4 != "0x80") exit 1}'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs
+          path: src/out/*.deb
+          if-no-files-found: error
